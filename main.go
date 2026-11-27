@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"time"
 	"unicode/utf8"
 
@@ -57,14 +58,17 @@ type userFailureCount struct {
 type loginAttempt struct {
 	Username    string    `json:"username"`
 	Succeeded   *bool     `json:"succeeded,string"`
+	OperationID string    `json:"operation_id"`
 	AttemptedAt time.Time `json:"attempted_at"`
 }
+
+var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func failedLoginRanking(pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rows, err := pool.Query(r.Context(), `
 			SELECT username, COUNT(result) AS failed_attempts
-			FROM users
+			FROM login_attempts
 			WHERE result = FALSE
 			GROUP BY username
 			ORDER BY failed_attempts DESC
@@ -96,20 +100,29 @@ func recordLoginAttempt(pool *pgxpool.Pool) http.HandlerFunc {
 			http.Error(w, "invalid login attempt", http.StatusBadRequest)
 			return
 		}
+		if !uuidPattern.MatchString(attempt.OperationID) {
+			http.Error(w, "operation_id must be a UUID", http.StatusBadRequest)
+			return
+		}
 		if attempt.Username == "" || utf8.RuneCountInString(attempt.Username) > 50 || attempt.Succeeded == nil || attempt.AttemptedAt.IsZero() {
 			http.Error(w, "expected username (1-50 characters), succeeded and attempted_at", http.StatusBadRequest)
 			return
 		}
 
-		_, err := pool.Exec(r.Context(), `
-			INSERT INTO users (username, result, entered_at)
-			VALUES ($1, $2, $3)`, attempt.Username, *attempt.Succeeded, attempt.AttemptedAt)
+		tag, err := pool.Exec(r.Context(), `
+			INSERT INTO login_attempts (id, username, result, entered_at)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (id) DO NOTHING`, attempt.OperationID, attempt.Username, *attempt.Succeeded, attempt.AttemptedAt)
 		if err != nil {
 			log.Print(err)
 			http.Error(w, "failed to save login attempt", http.StatusInternalServerError)
 			return
 		}
 
+		if tag.RowsAffected() == 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 	}
 }
